@@ -523,7 +523,6 @@ router.post(
       switch (data.constitution_type) {
         case "Individual":
           requiredDocuments = [
-            "photo_file",
             "pan_file",
             "aadhaar_file",
             "bank_file",
@@ -532,7 +531,6 @@ router.post(
 
         case "Proprietorship":
           requiredDocuments = [
-            "photo_file",
             "pan_file",
             "aadhaar_file",
             "bank_file",
@@ -549,7 +547,6 @@ router.post(
 
         case "Private Limited":
           requiredDocuments = [
-            "photo_file",
             "pan_file",
             "aadhaar_file",
             "bank_file",
@@ -571,7 +568,7 @@ router.post(
       );
       // ======================================================
       // PRIVATE LIMITED DIRECTOR DOCUMENT VALIDATION
-      // PAN + AADHAAR + PASSPORT
+      // PAN + AADHAAR
       // ======================================================
 
       if (data.constitution_type === "Private Limited") {
@@ -579,7 +576,6 @@ router.post(
           const directorDocuments = [
             `director_${director.director_number}_pan`,
             `director_${director.director_number}_aadhaar`,
-            `director_${director.director_number}_passport`,
           ];
 
           for (const fieldName of directorDocuments) {
