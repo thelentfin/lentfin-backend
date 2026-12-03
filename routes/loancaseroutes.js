@@ -2337,6 +2337,32 @@ LIMIT 1
         );
       }
 
+      // If REJECTED, reverse any recorded inflows and payout settlement status
+      // while preserving case & application details for display in Customer Applications
+      if (status === "REJECTED") {
+        try {
+          await db.promise().execute(
+            `DELETE FROM loan_case_corporate_inflows WHERE case_id = ?`,
+            [case_id]
+          );
+        } catch (inflowDeleteErr) {
+          console.error("Failed to clear corporate inflows on reject:", inflowDeleteErr.message);
+        }
+
+        await db.promise().execute(
+          `
+          UPDATE loan_case_payments
+          SET
+            sub_dsa_payout_status = 'PENDING',
+            corporate_received_amount = 0.00,
+            corporate_payment_status = 'PENDING',
+            corporate_received_at = NULL
+          WHERE case_id = ?
+          `,
+          [case_id]
+        );
+      }
+
       // Non-blocking Audit Log
       logAuditAction({
         req,
