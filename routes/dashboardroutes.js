@@ -514,12 +514,12 @@ router.get("/admin", requireAuth, async (req, res) => {
         }
       }
 
-      // Corporate Inflow & Admin Net Profit Spread Calculation
+      // Corporate Inflow & Admin Net Profit Spread Calculation (95% of Bank Master fallback rate)
       const effectiveRate =
         p?.corporate_rate !== null && p?.corporate_rate !== undefined && p?.corporate_rate !== ""
           ? Number(p.corporate_rate)
           : lc.bank_benchmark_rate !== null && lc.bank_benchmark_rate !== undefined && Number(lc.bank_benchmark_rate) > 0
-          ? Number(lc.bank_benchmark_rate)
+          ? Math.round(((Number(lc.bank_benchmark_rate) * 95) / 100) * 10000) / 10000
           : null;
 
       const corporateRate = effectiveRate !== null && !isNaN(effectiveRate) ? effectiveRate : null;
@@ -613,6 +613,8 @@ router.get("/admin", requireAuth, async (req, res) => {
       const effectiveRate =
         p?.corporate_rate !== null && p?.corporate_rate !== undefined && p?.corporate_rate !== ""
           ? Number(p.corporate_rate)
+          : lc.bank_benchmark_rate !== null && lc.bank_benchmark_rate !== undefined && Number(lc.bank_benchmark_rate) > 0
+          ? Math.round(((Number(lc.bank_benchmark_rate) * 95) / 100) * 10000) / 10000
           : lc.payout_percentage !== null && lc.payout_percentage !== undefined && lc.payout_percentage !== ""
           ? Number(lc.payout_percentage)
           : lc.slab_percentage !== null && lc.slab_percentage !== undefined && lc.slab_percentage !== ""

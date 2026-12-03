@@ -355,6 +355,7 @@ router.post(
       }
 
       // Auto-populate Corporate Inflow Rate & Revenue from Bank Master (bank_product_payout_options)
+      // LentFin receives 95% of the Bank Master rate from the Corporate company (e.g. 1% -> 0.95%)
       let corporateRate = null;
       if (loanCase.bank_id && loanCase.product_id) {
         try {
@@ -363,7 +364,7 @@ router.post(
             [loanCase.bank_id, loanCase.product_id]
           );
           if (bankOptionRows && bankOptionRows.length > 0 && Number(bankOptionRows[0].payout_percentage) > 0) {
-            corporateRate = Number(bankOptionRows[0].payout_percentage);
+            corporateRate = Math.round(((Number(bankOptionRows[0].payout_percentage) * 95) / 100) * 10000) / 10000;
           }
         } catch (bErr) {
           console.error("Failed to query bank master rate:", bErr);
@@ -378,7 +379,7 @@ router.post(
             [loanCase.payout_option_id]
           );
           if (optRows && optRows.length > 0 && Number(optRows[0].payout_percentage) > 0) {
-            corporateRate = Number(optRows[0].payout_percentage);
+            corporateRate = Math.round(((Number(optRows[0].payout_percentage) * 95) / 100) * 10000) / 10000;
           }
         } catch (e) {}
       }
@@ -1253,7 +1254,7 @@ router.post(
               [lc.bank_id, lc.product_id]
             );
             if (bRows.length > 0 && Number(bRows[0].payout_percentage) > 0) {
-              rate = Number(bRows[0].payout_percentage);
+              rate = Math.round(((Number(bRows[0].payout_percentage) * 95) / 100) * 10000) / 10000;
             }
           } catch (e) {}
         }
