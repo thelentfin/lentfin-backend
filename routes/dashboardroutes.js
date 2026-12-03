@@ -429,8 +429,15 @@ router.get("/admin", requireAuth, async (req, res) => {
       const sanctionAmt = Number(lc.sanction_amount || 0);
       const disbAmt = Number(lc.disbursement_amount || 0);
 
-      totalSanctioned += sanctionAmt;
-      totalDisbursed += disbAmt;
+      const status = String(lc.status || "").toUpperCase().trim();
+      const isAccepted = ["ACCEPTED", "APPROVED", "VERIFIED"].includes(status);
+      const isPending = ["SUBMITTED", "PENDING", "UNDER_REVIEW", "UNDER REVIEW"].includes(status);
+      const isRejected = ["REJECTED", "CANCELLED", "DECLINED"].includes(status);
+
+      if (!isRejected) {
+        totalSanctioned += sanctionAmt;
+        totalDisbursed += disbAmt;
+      }
 
       const baseAmount = disbAmt > 0 ? disbAmt : sanctionAmt;
       const paymentOption = String(p?.payment_option || lc.payment_option || "");
@@ -448,43 +455,41 @@ router.get("/admin", requireAuth, async (req, res) => {
         comm = Math.round((baseAmount * paymentPct) / 100);
       }
 
-      const status = String(lc.status || "").toUpperCase().trim();
-      const isAccepted = ["ACCEPTED", "APPROVED", "VERIFIED"].includes(status);
-      const isPending = ["SUBMITTED", "PENDING", "UNDER_REVIEW", "UNDER REVIEW"].includes(status);
-
       if (isAccepted) {
         earnedCommission += comm;
       } else if (isPending) {
         pendingCommission += comm;
       }
 
-      // Group by Bank Partner for Bank Distribution Breakdown
-      const bankName = (lc.bank_name || "Direct / Unassigned").trim();
-      if (!bankStats[bankName]) {
-        bankStats[bankName] = {
-          name: bankName,
-          count: 0,
-          volume: 0,
-          disbursed_volume: 0,
-          sanctioned_volume: 0,
-        };
-      }
-      bankStats[bankName].count += 1;
-      bankStats[bankName].volume += baseAmount;
-      bankStats[bankName].disbursed_volume += disbAmt;
-      bankStats[bankName].sanctioned_volume += sanctionAmt;
+      // Group by Bank Partner for Bank Distribution Breakdown (exclude rejected cases from active volumes)
+      if (!isRejected) {
+        const bankName = (lc.bank_name || "Direct / Unassigned").trim();
+        if (!bankStats[bankName]) {
+          bankStats[bankName] = {
+            name: bankName,
+            count: 0,
+            volume: 0,
+            disbursed_volume: 0,
+            sanctioned_volume: 0,
+          };
+        }
+        bankStats[bankName].count += 1;
+        bankStats[bankName].volume += baseAmount;
+        bankStats[bankName].disbursed_volume += disbAmt;
+        bankStats[bankName].sanctioned_volume += sanctionAmt;
 
-      // Group by Loan Product for Product Mix Breakdown
-      const productName = (lc.product_name || "Uncategorized").trim();
-      if (!productStats[productName]) {
-        productStats[productName] = {
-          name: productName,
-          count: 0,
-          volume: 0,
-        };
+        // Group by Loan Product for Product Mix Breakdown
+        const productName = (lc.product_name || "Uncategorized").trim();
+        if (!productStats[productName]) {
+          productStats[productName] = {
+            name: productName,
+            count: 0,
+            volume: 0,
+          };
+        }
+        productStats[productName].count += 1;
+        productStats[productName].volume += baseAmount;
       }
-      productStats[productName].count += 1;
-      productStats[productName].volume += baseAmount;
 
       // Group by DSA for Top 5 DSA Performance (only registered DSA partners)
       const cleanDsaName = (lc.dsa_name || "").trim();
@@ -500,19 +505,21 @@ router.get("/admin", requireAuth, async (req, res) => {
           };
         }
         dsaStats[cleanDsaName].count += 1;
-        dsaStats[cleanDsaName].volume += sanctionAmt;
+        if (!isRejected) {
+          dsaStats[cleanDsaName].volume += sanctionAmt;
+        }
         if (isAccepted) {
           dsaStats[cleanDsaName].commission += comm;
           dsaStats[cleanDsaName].accepted_count += 1;
         }
       }
 
-      // Corporate Inflow & Admin Net Profit Spread Calculation
+      // Corporate Inflow & Admin Net Profit Spread Calculation (95% of Bank Master fallback rate)
       const effectiveRate =
         p?.corporate_rate !== null && p?.corporate_rate !== undefined && p?.corporate_rate !== ""
           ? Number(p.corporate_rate)
           : lc.bank_benchmark_rate !== null && lc.bank_benchmark_rate !== undefined && Number(lc.bank_benchmark_rate) > 0
-          ? Number(lc.bank_benchmark_rate)
+          ? Math.round(((Number(lc.bank_benchmark_rate) * 95) / 100) * 10000) / 10000
           : null;
 
       const corporateRate = effectiveRate !== null && !isNaN(effectiveRate) ? effectiveRate : null;
@@ -579,6 +586,12 @@ router.get("/admin", requireAuth, async (req, res) => {
     let totalAdminProfit = 0;
 
     (loanCases[0] || []).forEach((lc) => {
+      const status = String(lc.status || "").toUpperCase().trim();
+      const isAccepted = ["ACCEPTED", "APPROVED", "VERIFIED"].includes(status);
+      const isRejected = ["REJECTED", "CANCELLED", "DECLINED"].includes(status);
+
+      if (isRejected) return;
+
       const p = paymentsMap[lc.id];
       const sanctionAmt = Number(lc.sanction_amount || 0);
       const disbAmt = Number(lc.disbursement_amount || 0);
@@ -600,6 +613,8 @@ router.get("/admin", requireAuth, async (req, res) => {
       const effectiveRate =
         p?.corporate_rate !== null && p?.corporate_rate !== undefined && p?.corporate_rate !== ""
           ? Number(p.corporate_rate)
+          : lc.bank_benchmark_rate !== null && lc.bank_benchmark_rate !== undefined && Number(lc.bank_benchmark_rate) > 0
+          ? Math.round(((Number(lc.bank_benchmark_rate) * 95) / 100) * 10000) / 10000
           : lc.payout_percentage !== null && lc.payout_percentage !== undefined && lc.payout_percentage !== ""
           ? Number(lc.payout_percentage)
           : lc.slab_percentage !== null && lc.slab_percentage !== undefined && lc.slab_percentage !== ""
@@ -622,9 +637,6 @@ router.get("/admin", requireAuth, async (req, res) => {
 
       const corporateReceivedAmount = Number(p?.corporate_received_amount || 0);
       const recoveryBalance = Math.max(0, Math.round((corporateInflowAmount - corporateReceivedAmount) * 100) / 100);
-
-      const status = String(lc.status || "").toUpperCase().trim();
-      const isAccepted = ["ACCEPTED", "APPROVED", "VERIFIED"].includes(status);
 
       totalBankInflow += corporateInflowAmount;
       totalCorporateReceived += corporateReceivedAmount;
@@ -807,7 +819,7 @@ router.get("/dsa", requireAuth, async (req, res) => {
           SUM(status='REJECTED') AS rejected,
           SUM(status='SUBMITTED') AS submitted,
           SUM(status='DRAFT') AS draft,
-          COALESCE(SUM(sanction_amount),0) AS totalSanctionAmount
+          COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(status, ''))) NOT IN ('REJECTED', 'CANCELLED', 'DECLINED') THEN sanction_amount ELSE 0 END), 0) AS totalSanctionAmount
         FROM loan_cases
         WHERE ${isSubDsa ? "sub_dsa_id=?" : "dsa_id=?"}
         `,
@@ -1007,8 +1019,15 @@ router.get("/dsa", requireAuth, async (req, res) => {
       const sanctionAmt = Number(lc.sanction_amount || 0);
       const disbAmt = Number(lc.disbursement_amount || 0);
 
-      totalSanctioned += sanctionAmt;
-      totalDisbursed += disbAmt;
+      const status = String(lc.status || "").toUpperCase().trim();
+      const isAccepted = ["ACCEPTED", "APPROVED", "VERIFIED"].includes(status);
+      const isPending = ["SUBMITTED", "PENDING", "UNDER_REVIEW", "UNDER REVIEW"].includes(status);
+      const isRejected = ["REJECTED", "CANCELLED", "DECLINED"].includes(status);
+
+      if (!isRejected) {
+        totalSanctioned += sanctionAmt;
+        totalDisbursed += disbAmt;
+      }
 
       const baseAmount = disbAmt > 0 ? disbAmt : sanctionAmt;
       const paymentOption = String(p?.payment_option || lc.payment_option || "");
@@ -1068,10 +1087,6 @@ router.get("/dsa", requireAuth, async (req, res) => {
         comm = grossAmt;
       }
 
-      const status = String(lc.status || "").toUpperCase().trim();
-      const isAccepted = ["ACCEPTED", "APPROVED", "VERIFIED"].includes(status);
-      const isPending = ["SUBMITTED", "PENDING", "UNDER_REVIEW", "UNDER REVIEW"].includes(status);
-
       if (isAccepted) {
         earnedCommission += comm;
       } else if (isPending) {
@@ -1126,16 +1141,22 @@ router.get("/dsa", requireAuth, async (req, res) => {
     const bankMap = {};
 
     enrichedLoanCases.forEach((lc) => {
-      const isSpot =
-        String(lc.payment_option || "").includes("48") ||
-        String(lc.payment_option || "").toUpperCase().includes("SPOT") ||
-        Number(lc.payment_percentage) === 0.85;
-      const targetSettlement = isSpot
-        ? payoutSettlement.spot48h
-        : payoutSettlement.standard5Days;
-      targetSettlement.casesCount += 1;
-      targetSettlement.disbursedAmount += Number(lc.disbursement_amount || 0);
-      targetSettlement.commissionEarned += Number(lc.commission_amount || 0);
+      const status = String(lc.status || "").toUpperCase().trim();
+      const isAccepted = ["ACCEPTED", "APPROVED", "VERIFIED"].includes(status);
+      const isRejected = ["REJECTED", "CANCELLED", "DECLINED"].includes(status);
+
+      if (!isRejected) {
+        const isSpot =
+          String(lc.payment_option || "").includes("48") ||
+          String(lc.payment_option || "").toUpperCase().includes("SPOT") ||
+          Number(lc.payment_percentage) === 0.85;
+        const targetSettlement = isSpot
+          ? payoutSettlement.spot48h
+          : payoutSettlement.standard5Days;
+        targetSettlement.casesCount += 1;
+        targetSettlement.disbursedAmount += Number(lc.disbursement_amount || 0);
+        targetSettlement.commissionEarned += Number(lc.commission_amount || 0);
+      }
 
       const bankName = lc.bank_name || "Other Partner Banks";
       if (!bankMap[bankName]) {
@@ -1148,11 +1169,12 @@ router.get("/dsa", requireAuth, async (req, res) => {
         };
       }
       bankMap[bankName].totalCases += 1;
-      bankMap[bankName].totalSanction += Number(lc.sanction_amount || 0);
-      bankMap[bankName].totalDisbursed += Number(lc.disbursement_amount || 0);
+      if (!isRejected) {
+        bankMap[bankName].totalSanction += Number(lc.sanction_amount || 0);
+        bankMap[bankName].totalDisbursed += Number(lc.disbursement_amount || 0);
+      }
 
-      const status = String(lc.status || "").toUpperCase().trim();
-      if (["ACCEPTED", "APPROVED", "VERIFIED"].includes(status)) {
+      if (isAccepted) {
         bankMap[bankName].approvedCases += 1;
       }
     });
