@@ -342,10 +342,10 @@ router.post(
         }
 
         if (subDsaPercentage !== null) {
-          if (subDsaPercentage >= paymentPercentage) {
+          if (subDsaPercentage > paymentPercentage) {
             return res.status(400).json({
               status: false,
-              message: `Sub-DSA share (${subDsaPercentage}%) must be strictly lesser than Master DSA base commission (${paymentPercentage}%)`,
+              message: `Sub-DSA share (${subDsaPercentage}%) cannot be higher than Master DSA base commission (${paymentPercentage}%)`,
             });
           }
           subDsaAmount = Math.round(((disbursedAmount * subDsaPercentage) / 100) * 100) / 100;

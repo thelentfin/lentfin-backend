@@ -943,7 +943,7 @@ router.post(
         console.warn("Audit lookup user warning:", uErr.message);
       }
 
-      // 1B. Enforce Validation: Sub-DSA rate must be strictly lesser than Master DSA rate
+      // 1B. Enforce Validation: Sub-DSA rate cannot be higher than Master DSA rate
       if (parentDsaId && parentDsaId > 0) {
         try {
           const [masterRows] = await db.promise().query(
@@ -966,10 +966,10 @@ router.post(
                   message: `Cannot configure rate: Master DSA has no configured rate for product #${prodId} on this bank. Please configure Master DSA's rate first.`,
                 });
               }
-              if (subRate >= masterRate) {
+              if (subRate > masterRate) {
                 return res.status(400).json({
                   status: false,
-                  message: `Invalid rate: Sub-DSA rate (${subRate}%) must be strictly lesser than Master DSA rate (${masterRate}%). It cannot be equal or higher.`,
+                  message: `Invalid rate: Sub-DSA rate (${subRate}%) cannot be higher than Master DSA rate (${masterRate}%).`,
                 });
               }
             }
