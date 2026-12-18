@@ -10,6 +10,7 @@ const db = require("../db");
 
 const authenticateAndAuthorize = require("../middleware/authMiddleware");
 const { logAuditAction } = require("../utils/auditLogger");
+const { ensureDsaPayoutSchema } = require("../utils/ensureDsaPayoutSchema");
 
 // ======================================================
 // NOTIFICATION HELPER
@@ -649,6 +650,8 @@ router.get(
 
       const isSubDsa = dsaResult[0].referred_by_dsa_id !== null;
 
+      await ensureDsaPayoutSchema();
+
       // ==================================================
       // STEP 4 - GET OWN PAYMENT DETAILS
       // ==================================================
@@ -673,6 +676,8 @@ router.get(
           lcp.dsa_override_percentage,
           lcp.dsa_override_amount,
           lcp.sub_dsa_payout_status,
+          lcp.is_dsa_payout_released,
+          lcp.dsa_payout_released_at,
           lcp.created_at,
           lcp.updated_at,
 
@@ -714,6 +719,39 @@ router.get(
       // ==================================================
 
       const payments = paymentRows.map((row) => {
+        const isReleased = Number(row.is_dsa_payout_released) === 1;
+
+        if (!isReleased) {
+          return {
+            dsa: {
+              id: row.dsa_id,
+              dsa_code: row.dsa_code,
+              name: row.dsa_name,
+              email: row.dsa_email,
+            },
+            loan_case: {
+              case_id: row.case_id,
+              case_number: row.case_number,
+              customer_name: row.customer_name,
+              sanction_amount: row.sanction_amount,
+              status: row.case_status,
+            },
+            payment: {
+              id: row.id,
+              is_dsa_payout_released: false,
+              payment_option: null,
+              payment_percentage: null,
+              loan_amount: row.loan_amount,
+              payment_amount: null,
+              sub_dsa_percentage: null,
+              sub_dsa_amount: null,
+              sub_dsa_payout_status: row.sub_dsa_payout_status,
+              created_at: row.created_at,
+              updated_at: row.updated_at,
+            },
+          };
+        }
+
         // If current user is Sub-DSA, present their specific rate & payout
         const effectivePct = isSubDsa && row.sub_dsa_percentage !== null
           ? row.sub_dsa_percentage
@@ -741,6 +779,7 @@ router.get(
 
           payment: {
             id: row.id,
+            is_dsa_payout_released: true,
             payment_option: isSubDsa
               ? (String(row.payment_option || "").includes("48") || String(row.payment_option || "").toUpperCase().includes("SPOT")
                   ? "Spot 48h Settlement"
@@ -1091,8 +1130,8 @@ router.put(
         ? Number(paymentRows[0].loan_amount)
         : Number(loanCase.sanction_amount || 0);
 
-      let dsaPaymentAmount = paymentRows.length > 0
-        ? Number(paymentRows[0].payment_amount || 0)
+      let dsaPaymentAmount = paymentRows.length > 0 && paymentRows[0].payment_amount !== null && paymentRows[0].payment_amount !== undefined
+        ? Number(paymentRows[0].payment_amount)
         : 0;
 
       let corpAmount = null;
@@ -1196,6 +1235,362 @@ router.put(
 // ======================================================
 
 // =========================================================================
+// SHARED HELPER: Ensure loan_case_payments row exists & compute payout split
+// =========================================================================
+async function ensurePaymentRowForCase(caseId, corporateRateOverride = null) {
+  await ensureDsaPayoutSchema();
+  let paymentRows = await query(
+    "SELECT * FROM loan_case_payments WHERE case_id = ? LIMIT 1",
+    [caseId]
+  );
+
+  if (paymentRows.length > 0) {
+    return paymentRows[0];
+  }
+
+  const caseRows = await query(
+    "SELECT * FROM loan_cases WHERE id = ? LIMIT 1",
+    [caseId]
+  );
+  if (caseRows.length === 0) {
+    return null;
+  }
+
+  const lc = caseRows[0];
+  const disbRows = await query(
+    "SELECT disbursement_amount FROM loan_case_disbursements WHERE case_id = ? LIMIT 1",
+    [caseId]
+  );
+  const disbAmt =
+    disbRows.length > 0 && Number(disbRows[0].disbursement_amount) > 0
+      ? Number(disbRows[0].disbursement_amount)
+      : Number(lc.sanction_amount || 0);
+
+  const dsaRate = lc.payout_percentage ? Number(lc.payout_percentage) : 0;
+  const dsaPayout = Math.round(((disbAmt * dsaRate) / 100) * 100) / 100;
+
+  let rate =
+    corporateRateOverride !== undefined && corporateRateOverride !== null
+      ? Number(corporateRateOverride)
+      : null;
+
+  if (rate === null && lc.bank_id && lc.product_id) {
+    try {
+      const bRows = await query(
+        "SELECT payout_percentage FROM bank_product_payout_options WHERE bank_id = ? AND product_id = ? ORDER BY id DESC LIMIT 1",
+        [lc.bank_id, lc.product_id]
+      );
+      if (bRows.length > 0 && Number(bRows[0].payout_percentage) > 0) {
+        rate = Math.round(((Number(bRows[0].payout_percentage) * 95) / 100) * 10000) / 10000;
+      }
+    } catch (e) {}
+  }
+
+  const corpAmt = rate !== null ? Math.round(((disbAmt * rate) / 100) * 100) / 100 : null;
+  const netRev = corpAmt !== null ? Math.round((corpAmt - dsaPayout) * 100) / 100 : null;
+
+  let subDsaPct = null;
+  let subDsaAmt = null;
+  let overridePct = null;
+  let overrideAmt = null;
+
+  if (lc.sub_dsa_id && lc.bank_id && lc.product_id) {
+    try {
+      const subRows = await query(
+        "SELECT payout_percentage FROM dsa_product_payout_rates WHERE dsa_id = ? AND bank_id = ? AND product_id = ? LIMIT 1",
+        [lc.sub_dsa_id, lc.bank_id, lc.product_id]
+      );
+      if (subRows.length > 0 && Number(subRows[0].payout_percentage) > 0) {
+        subDsaPct = Number(subRows[0].payout_percentage);
+        subDsaAmt = Math.round(((disbAmt * subDsaPct) / 100) * 100) / 100;
+        overridePct = Math.max(0, Math.round((dsaRate - subDsaPct) * 100) / 100);
+        overrideAmt = Math.max(0, Math.round((dsaPayout - subDsaAmt) * 100) / 100);
+      }
+    } catch (e) {}
+  }
+
+  await query(
+    `INSERT INTO loan_case_payments (
+      case_id, payment_option, payment_percentage, loan_amount, payment_amount,
+      sub_dsa_id, sub_dsa_percentage, sub_dsa_amount, dsa_override_percentage, dsa_override_amount, sub_dsa_payout_status,
+      corporate_rate, corporate_amount, admin_profit, corporate_received_amount, corporate_payment_status
+    ) VALUES (?, 'CUSTOM_RATE', ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, 0.00, 'PENDING')`,
+    [
+      caseId,
+      dsaRate,
+      disbAmt,
+      dsaPayout,
+      lc.sub_dsa_id || null,
+      subDsaPct,
+      subDsaAmt,
+      overridePct,
+      overrideAmt,
+      rate,
+      corpAmt,
+      netRev,
+    ]
+  );
+
+  paymentRows = await query(
+    "SELECT * FROM loan_case_payments WHERE case_id = ? LIMIT 1",
+    [caseId]
+  );
+  return paymentRows[0] || null;
+}
+
+function resolveDsaSplitForUpdatedPayout(paymentRow, newDsaPayout) {
+  const hasSubDsa = Boolean(paymentRow?.sub_dsa_id);
+  const subDsaAmt =
+    hasSubDsa && paymentRow.sub_dsa_amount !== null && paymentRow.sub_dsa_amount !== undefined
+      ? Number(paymentRow.sub_dsa_amount)
+      : null;
+
+  const dsaOverrideAmount =
+    hasSubDsa && subDsaAmt !== null
+      ? Math.max(0, Math.round((newDsaPayout - subDsaAmt) * 100) / 100)
+      : paymentRow?.dsa_override_amount ?? null;
+
+  return { dsaOverrideAmount };
+}
+
+async function emitCasePaymentUpdates(req, caseId, payloadType = "paymentUpdated") {
+  const io = req.app.get("io");
+  if (!io) return;
+
+  io.to("admin").emit("dashboardUpdated", { type: payloadType, caseId: Number(caseId) });
+  try {
+    const cRows = await query("SELECT dsa_id, sub_dsa_id FROM loan_cases WHERE id = ? LIMIT 1", [caseId]);
+    if (cRows.length > 0) {
+      if (cRows[0].dsa_id) {
+        io.to(`dsa_${cRows[0].dsa_id}`).emit("dashboardUpdated", { type: payloadType, caseId: Number(caseId) });
+      }
+      if (cRows[0].sub_dsa_id) {
+        io.to(`dsa_${cRows[0].sub_dsa_id}`).emit("dashboardUpdated", { type: payloadType, caseId: Number(caseId) });
+      }
+    }
+  } catch (e) {}
+}
+
+// =========================================================================
+// 7B. UPDATE DSA PAYOUT AMOUNT (Admin Editable Payout)
+// PUT /api/loan-payment/admin/dsa-payout/:case_id
+// =========================================================================
+router.put(
+  "/admin/dsa-payout/:case_id",
+  authenticateAndAuthorize("admin"),
+  async (req, res) => {
+    try {
+      const { case_id } = req.params;
+      const { dsa_payout_amount } = req.body;
+
+      if (!case_id || !/^\d+$/.test(String(case_id))) {
+        return res.status(400).json({ status: false, message: "Valid case_id is required" });
+      }
+
+      const parsedPayout = Number(dsa_payout_amount);
+      if (
+        dsa_payout_amount === undefined ||
+        dsa_payout_amount === null ||
+        dsa_payout_amount === "" ||
+        isNaN(parsedPayout) ||
+        !Number.isFinite(parsedPayout) ||
+        parsedPayout < 0
+      ) {
+        return res.status(400).json({
+          status: false,
+          message: "DSA payout amount must be a valid non-negative number",
+        });
+      }
+
+      const p = await ensurePaymentRowForCase(Number(case_id));
+      if (!p) {
+        return res.status(404).json({ status: false, message: "Loan case not found" });
+      }
+
+      const prevPayout =
+        p.payment_amount !== null && p.payment_amount !== undefined ? Number(p.payment_amount) : 0;
+      const newDsaPayout = Math.round(parsedPayout * 100) / 100;
+      const loanAmount = Number(p.loan_amount || 0);
+
+      let expectedTotal =
+        p.corporate_amount !== null && p.corporate_amount !== undefined
+          ? Number(p.corporate_amount)
+          : null;
+      if (
+        (expectedTotal === null || expectedTotal <= 0) &&
+        p.corporate_rate !== null &&
+        p.corporate_rate !== undefined &&
+        loanAmount > 0
+      ) {
+        expectedTotal = Math.round(((loanAmount * Number(p.corporate_rate)) / 100) * 100) / 100;
+      }
+
+      const adminProfit =
+        expectedTotal !== null
+          ? Math.round((expectedTotal - newDsaPayout) * 100) / 100
+          : p.admin_profit;
+
+      const { dsaOverrideAmount } = resolveDsaSplitForUpdatedPayout(p, newDsaPayout);
+
+      await query(
+        `UPDATE loan_case_payments
+         SET payment_amount = ?,
+             admin_profit = ?,
+             dsa_override_amount = ?,
+             corporate_amount = ?,
+             is_dsa_payout_released = 1,
+             dsa_payout_released_at = COALESCE(dsa_payout_released_at, NOW()),
+             updated_at = NOW()
+         WHERE case_id = ?`,
+        [
+          newDsaPayout,
+          adminProfit,
+          dsaOverrideAmount,
+          expectedTotal !== null ? expectedTotal : p.corporate_amount,
+          Number(case_id),
+        ]
+      );
+
+      await emitCasePaymentUpdates(req, case_id, "dsaPayoutUpdated");
+
+      logAuditAction({
+        req,
+        actionType: "DSA_PAYOUT_UPDATED",
+        module: "Settlements & Ledger",
+        entityId: `CASE-${case_id}`,
+        entityName: `Case #${case_id}`,
+        summary: `Updated & released DSA Payout Amount for Case #${case_id} to ₹${newDsaPayout}.`,
+        details: `Net Profit Spread updated to ${adminProfit !== null ? `₹${adminProfit}` : "—"}`,
+        previousValue: `₹${prevPayout}`,
+        newValue: `₹${newDsaPayout}`,
+      });
+
+      return res.status(200).json({
+        status: true,
+        message: "DSA payout amount saved & released to DSA successfully.",
+        data: {
+          case_id: Number(case_id),
+          payment_amount: newDsaPayout,
+          admin_profit: adminProfit,
+          dsa_override_amount: dsaOverrideAmount,
+          corporate_amount: expectedTotal !== null ? expectedTotal : p.corporate_amount,
+          is_dsa_payout_released: true,
+        },
+      });
+    } catch (err) {
+      console.error("UPDATE DSA PAYOUT ERROR:", err);
+      return res.status(500).json({ status: false, message: err.message });
+    }
+  }
+);
+
+// =========================================================================
+// 7C. UPDATE EXPECTED CORPORATE INFLOW AMOUNT (Admin Editable Expected Inflow)
+// PUT /api/loan-payment/admin/expected-inflow/:case_id
+// =========================================================================
+router.put(
+  "/admin/expected-inflow/:case_id",
+  authenticateAndAuthorize("admin"),
+  async (req, res) => {
+    try {
+      const { case_id } = req.params;
+      const { expected_inflow_amount } = req.body;
+
+      if (!case_id || !/^\d+$/.test(String(case_id))) {
+        return res.status(400).json({ status: false, message: "Valid case_id is required" });
+      }
+
+      const parsedExpected = Number(expected_inflow_amount);
+      if (
+        expected_inflow_amount === undefined ||
+        expected_inflow_amount === null ||
+        expected_inflow_amount === "" ||
+        isNaN(parsedExpected) ||
+        !Number.isFinite(parsedExpected) ||
+        parsedExpected < 0
+      ) {
+        return res.status(400).json({
+          status: false,
+          message: "Expected inflow amount must be a valid non-negative number",
+        });
+      }
+
+      const p = await ensurePaymentRowForCase(Number(case_id));
+      if (!p) {
+        return res.status(404).json({ status: false, message: "Loan case not found" });
+      }
+
+      const prevExpected =
+        p.corporate_amount !== null && p.corporate_amount !== undefined
+          ? Number(p.corporate_amount)
+          : 0;
+      const newExpectedInflow = Math.round(parsedExpected * 100) / 100;
+      const loanAmount = Number(p.loan_amount || 0);
+
+      const newCorporateRate =
+        loanAmount > 0
+          ? Math.round(((newExpectedInflow / loanAmount) * 100) * 10000) / 10000
+          : p.corporate_rate;
+
+      const dsaPayout =
+        p.payment_amount !== null && p.payment_amount !== undefined
+          ? Number(p.payment_amount)
+          : 0;
+
+      const adminProfit = Math.round((newExpectedInflow - dsaPayout) * 100) / 100;
+      const currentReceived = Number(p.corporate_received_amount || 0);
+
+      let newStatus = "PENDING";
+      if (currentReceived >= newExpectedInflow && newExpectedInflow > 0) {
+        newStatus = "RECEIVED";
+      } else if (currentReceived > 0) {
+        newStatus = "PARTIAL";
+      }
+
+      await query(
+        `UPDATE loan_case_payments
+         SET corporate_amount = ?,
+             corporate_rate = ?,
+             admin_profit = ?,
+             corporate_payment_status = ?,
+             updated_at = NOW()
+         WHERE case_id = ?`,
+        [newExpectedInflow, newCorporateRate, adminProfit, newStatus, Number(case_id)]
+      );
+
+      await emitCasePaymentUpdates(req, case_id, "expectedInflowUpdated");
+
+      logAuditAction({
+        req,
+        actionType: "EXPECTED_INFLOW_UPDATED",
+        module: "Settlements & Ledger",
+        entityId: `CASE-${case_id}`,
+        entityName: `Case #${case_id}`,
+        summary: `Updated Expected Corporate Inflow for Case #${case_id} to ₹${newExpectedInflow}.`,
+        details: `Effective Corporate Rate: ${newCorporateRate !== null ? `${newCorporateRate}%` : "—"} • Net Profit: ₹${adminProfit}`,
+        previousValue: `₹${prevExpected}`,
+        newValue: `₹${newExpectedInflow}`,
+      });
+
+      return res.status(200).json({
+        status: true,
+        message: "Expected inflow amount updated successfully.",
+        data: {
+          case_id: Number(case_id),
+          corporate_amount: newExpectedInflow,
+          corporate_rate: newCorporateRate,
+          admin_profit: adminProfit,
+          corporate_payment_status: newStatus,
+        },
+      });
+    } catch (err) {
+      console.error("UPDATE EXPECTED INFLOW ERROR:", err);
+      return res.status(500).json({ status: false, message: err.message });
+    }
+  }
+);
+
+// =========================================================================
 // 8. RECORD CORPORATE INFLOW TRANCHE & UPDATE RECOVERY
 // POST /api/loan-payment/record-corporate-inflow
 // =========================================================================
@@ -1209,6 +1604,8 @@ router.post(
         received_amount,
         corporate_received_at,
         corporate_rate,
+        dsa_payout_amount,
+        release_dsa_payout = false,
         payment_mode = "Direct Bank Transfer",
         utr_number,
         note,
@@ -1219,66 +1616,35 @@ router.post(
         return res.status(400).json({ status: false, message: "case_id is required" });
       }
 
-      let paymentRows = await query(
-        "SELECT * FROM loan_case_payments WHERE case_id = ? LIMIT 1",
-        [case_id]
-      );
-
-      // If payment record does not exist yet, find loan case and auto-create
-      if (paymentRows.length === 0) {
-        const caseRows = await query(
-          "SELECT * FROM loan_cases WHERE id = ? LIMIT 1",
-          [case_id]
-        );
-        if (caseRows.length === 0) {
-          return res.status(404).json({ status: false, message: "Loan case not found" });
-        }
-        const lc = caseRows[0];
-        const disbRows = await query(
-          "SELECT disbursement_amount FROM loan_case_disbursements WHERE case_id = ? LIMIT 1",
-          [case_id]
-        );
-        const disbAmt = disbRows.length > 0 && Number(disbRows[0].disbursement_amount) > 0
-          ? Number(disbRows[0].disbursement_amount)
-          : Number(lc.sanction_amount || 0);
-
-        const dsaRate = lc.payout_percentage ? Number(lc.payout_percentage) : 0;
-        const dsaPayout = Math.round(((disbAmt * dsaRate) / 100) * 100) / 100;
-        let rate = corporate_rate !== undefined && corporate_rate !== null
-          ? Number(corporate_rate)
-          : null;
-        if (rate === null && lc.bank_id && lc.product_id) {
-          try {
-            const bRows = await query(
-              "SELECT payout_percentage FROM bank_product_payout_options WHERE bank_id = ? AND product_id = ? ORDER BY id DESC LIMIT 1",
-              [lc.bank_id, lc.product_id]
-            );
-            if (bRows.length > 0 && Number(bRows[0].payout_percentage) > 0) {
-              rate = Math.round(((Number(bRows[0].payout_percentage) * 95) / 100) * 10000) / 10000;
-            }
-          } catch (e) {}
-        }
-        const corpAmt = rate !== null ? Math.round(((disbAmt * rate) / 100) * 100) / 100 : null;
-        const netRev = corpAmt !== null ? Math.round((corpAmt - dsaPayout) * 100) / 100 : null;
-
-        await query(
-          `INSERT INTO loan_case_payments (
-            case_id, payment_option, payment_percentage, loan_amount, payment_amount,
-            corporate_rate, corporate_amount, admin_profit, corporate_received_amount, corporate_payment_status
-          ) VALUES (?, 'CUSTOM_RATE', ?, ?, ?, ?, ?, ?, 0.00, 'PENDING')`,
-          [case_id, dsaRate, disbAmt, dsaPayout, rate, corpAmt, netRev]
-        );
-
-        paymentRows = await query(
-          "SELECT * FROM loan_case_payments WHERE case_id = ? LIMIT 1",
-          [case_id]
-        );
+      const p = await ensurePaymentRowForCase(case_id, corporate_rate);
+      if (!p) {
+        return res.status(404).json({ status: false, message: "Loan case not found" });
       }
 
-      const p = paymentRows[0];
       const incomingAmount = parseFloat(received_amount);
       if (isNaN(incomingAmount) || incomingAmount < 0) {
         return res.status(400).json({ status: false, message: "Valid received amount is required" });
+      }
+
+      const hasEditedDsaPayout =
+        dsa_payout_amount !== undefined &&
+        dsa_payout_amount !== null &&
+        dsa_payout_amount !== "";
+
+      let effectiveDsaPayout =
+        p.payment_amount !== null && p.payment_amount !== undefined
+          ? Number(p.payment_amount)
+          : 0;
+
+      if (hasEditedDsaPayout) {
+        const parsedDsaPayout = Number(dsa_payout_amount);
+        if (isNaN(parsedDsaPayout) || !Number.isFinite(parsedDsaPayout) || parsedDsaPayout < 0) {
+          return res.status(400).json({
+            status: false,
+            message: "DSA payout amount must be a valid non-negative number",
+          });
+        }
+        effectiveDsaPayout = Math.round(parsedDsaPayout * 100) / 100;
       }
 
       // Check if corporate rate was updated
@@ -1296,12 +1662,21 @@ router.post(
       let expectedTotal = p.corporate_amount !== null ? Number(p.corporate_amount) : 0;
       let adminProfit = p.admin_profit !== null ? Number(p.admin_profit) : 0;
       const loanAmount = Number(p.loan_amount || 0);
-      const dsaPayout = Number(p.payment_amount || 0);
 
-      if (effectiveRate !== null && loanAmount > 0 && (expectedTotal <= 0 || corporate_rate !== undefined)) {
+      if (
+        effectiveRate !== null &&
+        loanAmount > 0 &&
+        (p.corporate_amount === null || p.corporate_amount === undefined || corporate_rate !== undefined)
+      ) {
         expectedTotal = Math.round(((loanAmount * effectiveRate) / 100) * 100) / 100;
-        adminProfit = Math.round((expectedTotal - dsaPayout) * 100) / 100;
+        adminProfit = Math.round((expectedTotal - effectiveDsaPayout) * 100) / 100;
+      } else if (hasEditedDsaPayout && (expectedTotal > 0 || p.corporate_amount !== null)) {
+        adminProfit = Math.round((expectedTotal - effectiveDsaPayout) * 100) / 100;
       }
+
+      const { dsaOverrideAmount } = hasEditedDsaPayout
+        ? resolveDsaSplitForUpdatedPayout(p, effectiveDsaPayout)
+        : { dsaOverrideAmount: p.dsa_override_amount };
 
       const receivedDate = corporate_received_at || new Date().toISOString().slice(0, 10);
 
@@ -1375,36 +1750,59 @@ router.post(
         newStatus = "PARTIAL";
       }
 
+      const shouldReleaseDsaPayout = Boolean(
+        hasEditedDsaPayout || release_dsa_payout || Number(p.is_dsa_payout_released) === 1
+      );
+
       await query(
         `UPDATE loan_case_payments
-         SET corporate_rate = ?,
+         SET payment_amount = ?,
+             dsa_override_amount = ?,
+             corporate_rate = ?,
              corporate_amount = ?,
              admin_profit = ?,
              corporate_received_amount = ?,
              corporate_payment_status = ?,
              corporate_received_at = ?,
+             is_dsa_payout_released = ?,
+             dsa_payout_released_at = CASE WHEN ? = 1 THEN COALESCE(dsa_payout_released_at, NOW()) ELSE dsa_payout_released_at END,
              updated_at = NOW()
          WHERE case_id = ?`,
-        [effectiveRate, expectedTotal, adminProfit, newTotalReceived, newStatus, receivedDate, case_id]
+        [
+          effectiveDsaPayout,
+          dsaOverrideAmount,
+          effectiveRate,
+          expectedTotal,
+          adminProfit,
+          newTotalReceived,
+          newStatus,
+          receivedDate,
+          shouldReleaseDsaPayout ? 1 : 0,
+          shouldReleaseDsaPayout ? 1 : 0,
+          case_id,
+        ]
       );
 
       const recoveryBalance = Math.max(0, Math.round((expectedTotal - newTotalReceived) * 100) / 100);
 
       // Emit live dashboard refresh
-      const io = req.app.get("io");
-      if (io) {
-        io.to("admin").emit("dashboardUpdated", { type: "paymentUpdated", caseId: case_id });
-      }
+      await emitCasePaymentUpdates(req, case_id, "paymentUpdated");
 
       // Non-blocking Audit Log
+      const prevDsaPayout =
+        p.payment_amount !== null && p.payment_amount !== undefined ? Number(p.payment_amount) : 0;
+      const dsaChanged = hasEditedDsaPayout && effectiveDsaPayout !== prevDsaPayout;
       logAuditAction({
         req,
-        actionType: "INFLOW_RECORDED",
+        actionType: incomingAmount > 0 ? "INFLOW_RECORDED" : "DSA_PAYOUT_UPDATED",
         module: "Settlements & Ledger",
         entityId: `CASE-${case_id}`,
         entityName: `Case #${case_id}`,
-        summary: `Recorded corporate inflow of ₹${incomingAmount} for Case #${case_id}.`,
-        details: `Channel: ${payment_mode || "Direct Bank Transfer"} • UTR: ${utr_number || "—"} • Remaining Balance: ₹${recoveryBalance}`,
+        summary:
+          incomingAmount > 0
+            ? `Recorded corporate inflow of ₹${incomingAmount} for Case #${case_id}.${dsaChanged ? ` DSA Payout updated to ₹${effectiveDsaPayout}.` : ""}`
+            : `Updated DSA Payout Amount for Case #${case_id} to ₹${effectiveDsaPayout}.`,
+        details: `Channel: ${payment_mode || "Direct Bank Transfer"} • UTR: ${utr_number || "—"} • DSA Payout: ₹${effectiveDsaPayout} • Remaining Balance: ₹${recoveryBalance}`,
         previousValue: p.corporate_received_amount ? `₹${p.corporate_received_amount}` : "₹0.00",
         newValue: `₹${newTotalReceived}`,
       });
@@ -1413,6 +1811,8 @@ router.post(
         status: true,
         message: "Corporate inflow recorded successfully.",
         data: {
+          payment_amount: effectiveDsaPayout,
+          dsa_override_amount: dsaOverrideAmount,
           corporate_rate: effectiveRate,
           corporate_amount: expectedTotal,
           corporate_received_amount: newTotalReceived,
@@ -1420,6 +1820,7 @@ router.post(
           corporate_payment_status: newStatus,
           corporate_received_at: receivedDate,
           admin_profit: adminProfit,
+          is_dsa_payout_released: shouldReleaseDsaPayout,
         },
       });
     } catch (err) {

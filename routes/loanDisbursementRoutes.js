@@ -1201,7 +1201,7 @@ router.get(
             admin_profit: row.admin_profit !== null ? Number(row.admin_profit) : null,
             corporate_payment_status: row.corporate_payment_status || "PENDING",
             corporate_received_at: row.corporate_received_at || null,
-            dsa_payment_status: row.payment_amount ? "PAID" : "PENDING",
+            dsa_payment_status: row.payment_amount !== null && row.payment_amount !== undefined ? "PAID" : "PENDING",
             sub_dsa_id: row.sub_dsa_id || null,
             sub_dsa_percentage: row.sub_dsa_percentage !== null ? Number(row.sub_dsa_percentage) : null,
             sub_dsa_amount: row.sub_dsa_amount !== null ? Number(row.sub_dsa_amount) : null,

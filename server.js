@@ -54,6 +54,7 @@ const supportTicketRoutes = require("./routes/supportTicketRoutes");
 const adminVerificationRoutes = require("./routes/adminVerificationRoutes");
 const productPayoutRoutes = require("./routes/productPayoutRoutes");
 const auditLogRoutes = require("./routes/auditLogRoutes");
+const payoutManagementRoutes = require("./routes/payoutManagementRoutes");
 
 // ======================================================
 // CORS
@@ -102,6 +103,7 @@ app.use("/api/support-ticket", supportTicketRoutes);
 app.use("/api/admin-verification", adminVerificationRoutes);
 app.use("/api", productPayoutRoutes);
 app.use("/api/audit-logs", auditLogRoutes);
+app.use("/api/payouts", payoutManagementRoutes);
 // SERVER START
 // ======================================================
 

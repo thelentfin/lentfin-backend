@@ -3,6 +3,8 @@ const router = express.Router();
 
 const db = require("../db");
 const authenticateAndAuthorize = require("../middleware/authMiddleware");
+const { ensureDsaPayoutSchema } = require("../utils/ensureDsaPayoutSchema");
+const { ensurePayoutManagementSchema } = require("../utils/ensurePayoutManagementSchema");
 
 const requireAuth = authenticateAndAuthorize();
 
@@ -21,6 +23,9 @@ router.get("/admin", requireAuth, async (req, res) => {
         message: "Access denied.",
       });
     }
+
+    await ensureDsaPayoutSchema();
+    await ensurePayoutManagementSchema();
 
     const [
       companyCount,
@@ -319,7 +324,7 @@ router.get("/admin", requireAuth, async (req, res) => {
         (
           SELECT
             case_id,
-            SUM(payment_amount) AS total_paid
+            SUM(CASE WHEN is_dsa_payout_released = 1 THEN payment_amount ELSE 0 END) AS total_paid
           FROM loan_case_payments
           GROUP BY case_id
         ) pay
@@ -449,7 +454,7 @@ router.get("/admin", requireAuth, async (req, res) => {
           : 0;
 
       let comm = 0;
-      if (p?.payment_amount && Number(p.payment_amount) > 0) {
+      if (p?.payment_amount !== null && p?.payment_amount !== undefined) {
         comm = Number(p.payment_amount);
       } else if (baseAmount > 0) {
         comm = Math.round((baseAmount * paymentPct) / 100);
@@ -525,7 +530,7 @@ router.get("/admin", requireAuth, async (req, res) => {
       const corporateRate = effectiveRate !== null && !isNaN(effectiveRate) ? effectiveRate : null;
 
       let corporateInflowAmount = 0;
-      if (p?.corporate_amount !== null && p?.corporate_amount !== undefined && Number(p.corporate_amount) > 0) {
+      if (p?.corporate_amount !== null && p?.corporate_amount !== undefined) {
         corporateInflowAmount = Number(p.corporate_amount);
       } else if (corporateRate !== null && baseAmount > 0) {
         corporateInflowAmount = Math.round(((baseAmount * corporateRate) / 100) * 100) / 100;
@@ -533,12 +538,12 @@ router.get("/admin", requireAuth, async (req, res) => {
 
       let netProfitSpread = 0;
       if (corporateRate !== null) {
-        netProfitSpread = Math.max(0, Math.round((corporateInflowAmount - comm) * 100) / 100);
+        netProfitSpread = Math.round((corporateInflowAmount - comm) * 100) / 100;
       }
 
       return {
         ...lc,
-        payment_amount: p?.payment_amount || comm,
+        payment_amount: p?.payment_amount !== null && p?.payment_amount !== undefined ? Number(p.payment_amount) : comm,
         payment_option: p?.payment_option && !p.payment_option.includes("5 Days") ? p.payment_option : (paymentPct > 0 ? `${paymentPct}% Custom Rate` : "Custom Rate"),
         payment_percentage: paymentPct,
         commission_rate: paymentPct,
@@ -604,7 +609,7 @@ router.get("/admin", requireAuth, async (req, res) => {
           : (paymentOption.includes("48") || paymentOption.includes("SPOT") ? 0.85 : 0.90);
 
       let dsaCommissionAmount = 0;
-      if (p?.payment_amount && Number(p.payment_amount) > 0) {
+      if (p?.payment_amount !== null && p?.payment_amount !== undefined) {
         dsaCommissionAmount = Number(p.payment_amount);
       } else if (baseAmount > 0) {
         dsaCommissionAmount = Math.round((baseAmount * dsaCommissionRate) / 100);
@@ -624,7 +629,7 @@ router.get("/admin", requireAuth, async (req, res) => {
       const corporateRate = effectiveRate !== null && !isNaN(effectiveRate) ? effectiveRate : null;
 
       let corporateInflowAmount = 0;
-      if (p?.corporate_amount !== null && p?.corporate_amount !== undefined && Number(p.corporate_amount) > 0) {
+      if (p?.corporate_amount !== null && p?.corporate_amount !== undefined) {
         corporateInflowAmount = Number(p.corporate_amount);
       } else if (corporateRate !== null && baseAmount > 0) {
         corporateInflowAmount = Math.round(((baseAmount * corporateRate) / 100) * 100) / 100;
@@ -632,7 +637,7 @@ router.get("/admin", requireAuth, async (req, res) => {
 
       let netProfitSpread = 0;
       if (corporateRate !== null) {
-        netProfitSpread = Math.max(0, Math.round((corporateInflowAmount - dsaCommissionAmount) * 100) / 100);
+        netProfitSpread = Math.round((corporateInflowAmount - dsaCommissionAmount) * 100) / 100;
       }
 
       const corporateReceivedAmount = Number(p?.corporate_received_amount || 0);
@@ -767,6 +772,9 @@ router.get("/dsa", requireAuth, async (req, res) => {
 
     const dsaId = req.user.id;
 
+    await ensureDsaPayoutSchema();
+    await ensurePayoutManagementSchema();
+
     // 1. Fetch DSA Profile first to determine if user is a Referral Agent (Sub-DSA)
     const [profileRows] = await db.promise().query(
       `
@@ -805,6 +813,7 @@ router.get("/dsa", requireAuth, async (req, res) => {
       disbursements,
       notifications,
       smAsmDetails,
+      payoutLedgers,
     ] = await Promise.all([
 
       // ==================================================
@@ -894,7 +903,7 @@ router.get("/dsa", requireAuth, async (req, res) => {
         (
           SELECT
             case_id,
-            SUM(payment_amount) AS total_paid
+            SUM(CASE WHEN is_dsa_payout_released = 1 THEN payment_amount ELSE 0 END) AS total_paid
           FROM loan_case_payments
           GROUP BY case_id
         ) pay
@@ -998,6 +1007,27 @@ router.get("/dsa", requireAuth, async (req, res) => {
         `,
         [dsaId]
       ),
+
+      // ==================================================
+      // LIVE ADMIN PAYOUT LEDGERS (DSA vs SUB-DSA)
+      // ==================================================
+
+      db.promise().query(
+        isSubDsa
+          ? `
+            SELECT case_id, voucher_number, commission_percentage,
+                   total_payout_amount, total_paid_amount, remaining_amount, payment_status
+            FROM sub_dsa_payouts
+            WHERE sub_dsa_partner_id = ?
+            `
+          : `
+            SELECT case_id, voucher_number, commission_percentage,
+                   total_payout_amount, total_paid_amount, remaining_amount, payment_status
+            FROM dsa_payouts
+            WHERE dsa_partner_id = ?
+            `,
+        [dsaId]
+      ),
     ]);
 
     // ==================================================
@@ -1007,6 +1037,11 @@ router.get("/dsa", requireAuth, async (req, res) => {
     const paymentsMap = {};
     (payments[0] || []).forEach((p) => {
       if (p && p.case_id) paymentsMap[p.case_id] = p;
+    });
+
+    const payoutLedgerMap = {};
+    (payoutLedgers[0] || []).forEach((pl) => {
+      if (pl && pl.case_id) payoutLedgerMap[pl.case_id] = pl;
     });
 
     let totalSanctioned = 0;
@@ -1035,6 +1070,36 @@ router.get("/dsa", requireAuth, async (req, res) => {
       // Check if this case was introduced by a Sub-DSA
       const hasSubDsa = !isSubDsa && Boolean(lc.sub_dsa_id || p?.sub_dsa_id);
 
+      // Check if Admin has recorded at least one actual payment tranche for this DSA / Sub-DSA
+      const ledger = payoutLedgerMap[lc.id] || null;
+      const ledgerPaid = ledger ? Number(ledger.total_paid_amount || 0) : 0;
+      const isPayoutReleased = ledgerPaid > 0;
+
+      if (!isPayoutReleased) {
+        return {
+          ...lc,
+          is_dsa_payout_released: false,
+          payout_voucher_number: ledger?.voucher_number || null,
+          payout_total_amount: null,
+          payout_paid_amount: 0,
+          payout_remaining_amount: null,
+          payout_payment_status: ledger?.payment_status || "Pending",
+          has_sub_dsa: hasSubDsa,
+          gross_payment_amount: null,
+          gross_payment_percentage: null,
+          sub_dsa_id: lc.sub_dsa_id || p?.sub_dsa_id || null,
+          sub_dsa_percentage: null,
+          sub_dsa_amount: null,
+          dsa_override_percentage: null,
+          dsa_override_amount: null,
+          payment_amount: null,
+          payment_option: null,
+          payment_percentage: null,
+          commission_rate: null,
+          commission_amount: null,
+        };
+      }
+
       // Base platform slab rate and gross amount
       const basePlatformPct =
         p?.payment_percentage !== undefined && p?.payment_percentage !== null && Number(p.payment_percentage) > 0
@@ -1044,9 +1109,14 @@ router.get("/dsa", requireAuth, async (req, res) => {
           : 0;
 
       const grossAmt =
-        p?.payment_amount && Number(p.payment_amount) > 0
+        p?.payment_amount !== null && p?.payment_amount !== undefined
           ? Number(p.payment_amount)
           : (baseAmount > 0 ? Math.round((baseAmount * basePlatformPct) / 100) : 0);
+
+      const effectiveGrossPct =
+        baseAmount > 0
+          ? Math.round(((grossAmt / baseAmount) * 100) * 100) / 100
+          : basePlatformPct;
 
       // Sub-DSA rate and amount if present
       const subDsaPct =
@@ -1060,57 +1130,75 @@ router.get("/dsa", requireAuth, async (req, res) => {
           : (baseAmount > 0 && subDsaPct !== null ? Math.round(((baseAmount * subDsaPct) / 100) * 100) / 100 : null);
 
       // Master DSA override rate and amount
-      const overridePct =
-        p?.dsa_override_percentage !== null && p?.dsa_override_percentage !== undefined
-          ? Number(p.dsa_override_percentage)
-          : (subDsaPct !== null ? Math.round((basePlatformPct - subDsaPct) * 100) / 100 : null);
-
       const overrideAmt =
         p?.dsa_override_amount !== null && p?.dsa_override_amount !== undefined
           ? Number(p.dsa_override_amount)
-          : (subDsaAmt !== null ? Math.round((grossAmt - subDsaAmt) * 100) / 100 : null);
+          : (subDsaAmt !== null ? Math.max(0, Math.round((grossAmt - subDsaAmt) * 100) / 100) : null);
 
-      let comm = 0;
-      let effectiveRate = basePlatformPct;
+      const overridePct =
+        baseAmount > 0 && overrideAmt !== null
+          ? Math.round(((overrideAmt / baseAmount) * 100) * 100) / 100
+          : p?.dsa_override_percentage !== null && p?.dsa_override_percentage !== undefined
+          ? Number(p.dsa_override_percentage)
+          : (subDsaPct !== null ? Math.max(0, Math.round((effectiveGrossPct - subDsaPct) * 100) / 100) : null);
+
+      const ledgerApproved = ledger ? Number(ledger.total_payout_amount || 0) : 0;
+      const ledgerRemaining = ledger ? Number(ledger.remaining_amount || 0) : 0;
+      let effectiveRate = effectiveGrossPct;
 
       if (isSubDsa) {
-        // Sub-DSA gets their agreed referral share
-        effectiveRate = subDsaPct;
-        comm = subDsaAmt !== null ? subDsaAmt : (baseAmount > 0 && subDsaPct !== null ? Math.round(((baseAmount * subDsaPct) / 100) * 100) / 100 : 0);
+        effectiveRate =
+          ledger?.commission_percentage !== undefined && ledger?.commission_percentage !== null
+            ? Number(ledger.commission_percentage)
+            : subDsaPct;
       } else if (hasSubDsa) {
-        // Master DSA for Sub-DSA case: earns their net override margin
-        effectiveRate = overridePct !== null ? overridePct : basePlatformPct;
-        comm = overrideAmt !== null ? overrideAmt : grossAmt;
+        effectiveRate =
+          ledger?.commission_percentage !== undefined && ledger?.commission_percentage !== null
+            ? Number(ledger.commission_percentage)
+            : (overridePct !== null ? overridePct : effectiveGrossPct);
       } else {
-        // Direct DSA case: Master DSA earns full direct commission
-        effectiveRate = basePlatformPct;
-        comm = grossAmt;
+        effectiveRate =
+          ledger?.commission_percentage !== undefined && ledger?.commission_percentage !== null
+            ? Number(ledger.commission_percentage)
+            : effectiveGrossPct;
       }
 
-      if (isAccepted) {
+      // Live DSA/Sub-DSA visible payout amount matches the exact sum paid by Admin tranches
+      const comm = ledgerPaid;
+
+      if (!isRejected) {
         earnedCommission += comm;
-      } else if (isPending) {
-        pendingCommission += comm;
+        if (ledgerRemaining > 0) {
+          pendingCommission += ledgerRemaining;
+        }
       }
 
       const defaultPlanLabel = isSubDsa
         ? "Partner Referral Share"
-        : (basePlatformPct > 0 ? `${basePlatformPct}% Custom Rate` : "Custom Rate");
+        : (effectiveGrossPct > 0 ? `${effectiveGrossPct}% Custom Rate` : "Custom Rate");
 
       const finalPaymentOption = isSubDsa
         ? (paymentOption.includes("48") || paymentOption.includes("SPOT") ? "Spot 48h Settlement" : "Standard 5-Days Settlement")
-        : (p?.payment_option || defaultPlanLabel);
+        : (p?.payment_option && !String(p.payment_option).includes("5 Days") && p.payment_option !== "CUSTOM_RATE"
+            ? p.payment_option
+            : defaultPlanLabel);
 
       return {
         ...lc,
+        is_dsa_payout_released: true,
+        payout_voucher_number: ledger.voucher_number,
+        payout_total_amount: ledgerApproved,
+        payout_paid_amount: ledgerPaid,
+        payout_remaining_amount: ledgerRemaining,
+        payout_payment_status: ledger.payment_status,
         has_sub_dsa: hasSubDsa,
         gross_payment_amount: grossAmt,
-        gross_payment_percentage: basePlatformPct,
+        gross_payment_percentage: effectiveGrossPct,
         sub_dsa_id: lc.sub_dsa_id || p?.sub_dsa_id || null,
         sub_dsa_percentage: subDsaPct,
-        sub_dsa_amount: subDsaAmt,
+        sub_dsa_amount: isSubDsa ? ledgerPaid : subDsaAmt,
         dsa_override_percentage: overridePct,
-        dsa_override_amount: overrideAmt,
+        dsa_override_amount: !isSubDsa && hasSubDsa ? ledgerPaid : overrideAmt,
         payment_amount: comm,
         payment_option: finalPaymentOption,
         payment_percentage: effectiveRate,
@@ -1123,15 +1211,17 @@ router.get("/dsa", requireAuth, async (req, res) => {
     // AGGREGATIONS: PAYOUT SETTLEMENT & BANK PERFORMANCE
     // ==================================================
 
+    const hasReleasedPayouts = enrichedLoanCases.some((lc) => lc.is_dsa_payout_released);
+
     const payoutSettlement = {
       spot48h: {
-        rate: isSubDsa ? "Partner Rate" : "0.85%",
+        rate: hasReleasedPayouts ? (isSubDsa ? "Partner Rate" : "Custom Rate") : "—",
         casesCount: 0,
         disbursedAmount: 0,
         commissionEarned: 0,
       },
       standard5Days: {
-        rate: isSubDsa ? "Partner Rate" : "0.90%",
+        rate: hasReleasedPayouts ? (isSubDsa ? "Partner Rate" : "Custom Rate") : "—",
         casesCount: 0,
         disbursedAmount: 0,
         commissionEarned: 0,
@@ -1155,7 +1245,9 @@ router.get("/dsa", requireAuth, async (req, res) => {
           : payoutSettlement.standard5Days;
         targetSettlement.casesCount += 1;
         targetSettlement.disbursedAmount += Number(lc.disbursement_amount || 0);
-        targetSettlement.commissionEarned += Number(lc.commission_amount || 0);
+        if (lc.is_dsa_payout_released) {
+          targetSettlement.commissionEarned += Number(lc.commission_amount || 0);
+        }
       }
 
       const bankName = lc.bank_name || "Other Partner Banks";
@@ -1193,36 +1285,85 @@ router.get("/dsa", requireAuth, async (req, res) => {
     // FINAL RESPONSE
     // ==================================================
 
-    // For Sub-DSA: sanitize payments array so no master DSA override or admin corporate earnings are leaked
-    const sanitizedPayments = isSubDsa
-      ? (payments[0] || []).map((p) => {
-          const isSpot =
-            String(p.payment_option || "").includes("48") ||
-            String(p.payment_option || "").toUpperCase().includes("SPOT");
-          return {
-            id: p.id,
-            case_id: p.case_id,
-            case_number: p.case_number,
-            customer_name: p.customer_name,
-            loan_amount: p.loan_amount,
-            payment_option: isSpot ? "Spot 48h Settlement" : "Standard 5-Days Settlement",
-            payment_percentage:
-              p.sub_dsa_percentage !== null && p.sub_dsa_percentage !== undefined
-                ? Number(p.sub_dsa_percentage)
-                : null,
-            payment_amount:
-              p.sub_dsa_amount !== null && p.sub_dsa_amount !== undefined
-                ? Number(p.sub_dsa_amount)
-                : null,
-            sub_dsa_id: p.sub_dsa_id,
-            sub_dsa_percentage: p.sub_dsa_percentage,
-            sub_dsa_amount: p.sub_dsa_amount,
-            sub_dsa_payout_status: p.sub_dsa_payout_status,
-            created_at: p.created_at,
-            updated_at: p.updated_at,
-          };
-        })
-      : payments[0];
+    // Sanitize payments array: withhold unreleased payouts for all DSA/Sub-DSA users,
+    // and for Sub-DSA never leak Master DSA override or Admin corporate earnings
+    const sanitizedPayments = (payments[0] || []).map((p) => {
+      const ledger = payoutLedgerMap[p.case_id] || null;
+      const ledgerPaid = ledger ? Number(ledger.total_paid_amount || 0) : 0;
+      const isReleased = ledgerPaid > 0;
+      if (!isReleased) {
+        return {
+          id: p.id,
+          case_id: p.case_id,
+          case_number: p.case_number,
+          customer_name: p.customer_name,
+          loan_amount: p.loan_amount,
+          is_dsa_payout_released: false,
+          payout_total_amount: null,
+          payout_paid_amount: 0,
+          payout_remaining_amount: null,
+          payout_payment_status: ledger?.payment_status || "Pending",
+          payout_voucher_number: ledger?.voucher_number || null,
+          payment_option: null,
+          payment_percentage: null,
+          payment_amount: null,
+          sub_dsa_id: p.sub_dsa_id,
+          sub_dsa_percentage: null,
+          sub_dsa_amount: null,
+          dsa_override_percentage: null,
+          dsa_override_amount: null,
+          sub_dsa_payout_status: p.sub_dsa_payout_status,
+          created_at: p.created_at,
+          updated_at: p.updated_at,
+        };
+      }
+
+      const ledgerApproved = Number(ledger.total_payout_amount || 0);
+      const ledgerRemaining = Number(ledger.remaining_amount || 0);
+
+      if (isSubDsa) {
+        const isSpot =
+          String(p.payment_option || "").includes("48") ||
+          String(p.payment_option || "").toUpperCase().includes("SPOT");
+        return {
+          id: p.id,
+          case_id: p.case_id,
+          case_number: p.case_number,
+          customer_name: p.customer_name,
+          loan_amount: p.loan_amount,
+          is_dsa_payout_released: true,
+          payout_voucher_number: ledger.voucher_number,
+          payout_total_amount: ledgerApproved,
+          payout_paid_amount: ledgerPaid,
+          payout_remaining_amount: ledgerRemaining,
+          payout_payment_status: ledger.payment_status,
+          payment_option: isSpot ? "Spot 48h Settlement" : "Standard 5-Days Settlement",
+          payment_percentage:
+            p.sub_dsa_percentage !== null && p.sub_dsa_percentage !== undefined
+              ? Number(p.sub_dsa_percentage)
+              : null,
+          payment_amount: ledgerPaid,
+          sub_dsa_id: p.sub_dsa_id,
+          sub_dsa_percentage: p.sub_dsa_percentage,
+          sub_dsa_amount: ledgerPaid,
+          sub_dsa_payout_status: ledger.payment_status === "Fully Paid" ? "PAID" : "PENDING",
+          created_at: p.created_at,
+          updated_at: p.updated_at,
+        };
+      }
+
+      return {
+        ...p,
+        is_dsa_payout_released: true,
+        payout_voucher_number: ledger.voucher_number,
+        payout_total_amount: ledgerApproved,
+        payout_paid_amount: ledgerPaid,
+        payout_remaining_amount: ledgerRemaining,
+        payout_payment_status: ledger.payment_status,
+        payment_amount: ledgerPaid,
+        dsa_override_amount: p.sub_dsa_id ? ledgerPaid : p.dsa_override_amount,
+      };
+    });
 
     return res.status(200).json({
       status: true,
@@ -1239,6 +1380,7 @@ router.get("/dsa", requireAuth, async (req, res) => {
           totalSanctionAmount:
             loanSummary[0][0].totalSanctionAmount || totalSanctioned || 0,
           totalDisbursedAmount: totalDisbursed,
+          hasReleasedPayouts,
           earnedCommission: earnedCommission,
           pendingCommission: pendingCommission,
           totalCommission: earnedCommission,

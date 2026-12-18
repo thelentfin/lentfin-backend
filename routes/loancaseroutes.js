@@ -10,6 +10,8 @@ const multer = require("multer");
 
 const authenticateAndAuthorize = require("../middleware/authMiddleware");
 const { logAuditAction } = require("../utils/auditLogger");
+const { ensureDsaPayoutSchema } = require("../utils/ensureDsaPayoutSchema");
+const { ensurePayoutManagementSchema } = require("../utils/ensurePayoutManagementSchema");
 
 // ======================================================
 // CLOUDINARY
@@ -1326,6 +1328,9 @@ router.get(
 
       const isSubDsa = dsaResult[0].referred_by_dsa_id !== null;
 
+      await ensureDsaPayoutSchema();
+      await ensurePayoutManagementSchema();
+
       const cases = await query(
         `
           SELECT
@@ -1347,6 +1352,16 @@ router.get(
   lc.loan_account_number,
 
   lc.sanction_amount,
+  CASE
+    WHEN COALESCE(${isSubDsa ? "sdp.total_paid_amount" : "dp.total_paid_amount"}, 0) > 0
+    THEN 1
+    ELSE 0
+  END AS is_dsa_payout_released,
+  COALESCE(${isSubDsa ? "sdp.total_paid_amount" : "dp.total_paid_amount"}, 0) AS payout_paid_amount,
+  COALESCE(${isSubDsa ? "sdp.total_payout_amount" : "dp.total_payout_amount"}, 0) AS payout_total_amount,
+  COALESCE(${isSubDsa ? "sdp.remaining_amount" : "dp.remaining_amount"}, 0) AS payout_remaining_amount,
+  ${isSubDsa ? "sdp.payment_status" : "dp.payment_status"} AS payout_payment_status,
+  ${isSubDsa ? "sdp.voucher_number" : "dp.voucher_number"} AS payout_voucher_number,
 
   lc.status,
   lc.reviewed_at,
@@ -1365,6 +1380,15 @@ ON lc.bank_id = b.id
 
 LEFT JOIN dsa_users sub_dsa
 ON lc.sub_dsa_id = sub_dsa.id
+
+LEFT JOIN loan_case_payments lcp
+ON lc.id = lcp.case_id
+
+${
+  isSubDsa
+    ? "LEFT JOIN sub_dsa_payouts sdp ON lc.id = sdp.case_id AND sdp.sub_dsa_partner_id = lc.sub_dsa_id"
+    : "LEFT JOIN dsa_payouts dp ON lc.id = dp.case_id AND dp.dsa_partner_id = lc.dsa_id"
+}
 
 WHERE ${isSubDsa ? "lc.sub_dsa_id = ?" : "lc.dsa_id = ?"}
 
@@ -1442,6 +1466,7 @@ ORDER BY lc.id DESC;
 
       const result = cases.map((loanCase) => ({
         ...loanCase,
+        is_dsa_payout_released: Boolean(Number(loanCase.is_dsa_payout_released) === 1),
         is_car_loan: Boolean(loanCase.is_car_loan || carLoanMap[loanCase.id]),
         car_loan_details: carLoanMap[loanCase.id] || null,
         documents: documents.filter(
@@ -2349,6 +2374,8 @@ LIMIT 1
           console.error("Failed to clear corporate inflows on reject:", inflowDeleteErr.message);
         }
 
+        await ensureDsaPayoutSchema();
+      await ensurePayoutManagementSchema();
         await db.promise().execute(
           `
           UPDATE loan_case_payments
@@ -2356,7 +2383,9 @@ LIMIT 1
             sub_dsa_payout_status = 'PENDING',
             corporate_received_amount = 0.00,
             corporate_payment_status = 'PENDING',
-            corporate_received_at = NULL
+            corporate_received_at = NULL,
+            is_dsa_payout_released = 0,
+            dsa_payout_released_at = NULL
           WHERE case_id = ?
           `,
           [case_id]
