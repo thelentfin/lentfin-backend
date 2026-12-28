@@ -12,6 +12,7 @@ const deleteFromCloudinary = require("../utils/cloudinaryDelete");
 const { dsaSignupSchema } = require("../validations/dsaValidation");
 const { sendEmail } = require("../utils/brevoEmail");
 const { logAuditAction } = require("../utils/auditLogger");
+const { ensureDsaPayoutSchema } = require("../utils/ensureDsaPayoutSchema");
 // ======================================================
 // DATABASE QUERY HELPER
 // ======================================================
@@ -4475,6 +4476,8 @@ router.get(
 
       const partner = partnerResult[0];
 
+      await ensureDsaPayoutSchema();
+
       // Fetch partner's loan cases
       const casesSql = `
         SELECT 
@@ -4487,8 +4490,9 @@ router.get(
           lc.created_at,
           prod.product_name,
           b.bank_name,
-          COALESCE(lcp.sub_dsa_amount, 0) AS sub_dsa_commission_amount,
-          lcp.sub_dsa_percentage,
+          COALESCE(lcp.is_dsa_payout_released, 0) AS is_dsa_payout_released,
+          CASE WHEN COALESCE(lcp.is_dsa_payout_released, 0) = 1 THEN COALESCE(lcp.sub_dsa_amount, 0) ELSE NULL END AS sub_dsa_commission_amount,
+          CASE WHEN COALESCE(lcp.is_dsa_payout_released, 0) = 1 THEN lcp.sub_dsa_percentage ELSE NULL END AS sub_dsa_percentage,
           lcp.sub_dsa_payout_status
         FROM loan_cases lc
         LEFT JOIN products prod ON lc.product_id = prod.id
@@ -4499,7 +4503,11 @@ router.get(
         ORDER BY lc.id DESC
       `;
 
-      const cases = await query(casesSql, [partnerId]);
+      const rawCases = await query(casesSql, [partnerId]);
+      const cases = rawCases.map((row) => ({
+        ...row,
+        is_dsa_payout_released: Boolean(Number(row.is_dsa_payout_released) === 1),
+      }));
 
       return res.json({
         status: true,
